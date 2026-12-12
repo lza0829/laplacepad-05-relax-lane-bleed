@@ -28,7 +28,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-ws = PadWorkspace(ROOT)
+ws = PadWorkspace(ROOT, solve_ms_limit=SOLVE_MS_LIMIT, asan_ms_limit=ASAN_MS_LIMIT)
+
+_CASE_BY_ID = {c["编号"]: c for c in CASES}
 
 
 class CaseBody(BaseModel):
@@ -39,52 +41,16 @@ class DrillBody(BaseModel):
     编号: str = Field(min_length=1)
 
 
-def _gates(solve: dict[str, Any] | None, asan: dict[str, Any] | None) -> dict[str, Any]:
-    s = solve or ws._last_solve or {}
-    a = asan if asan is not None else ws._last_asan
-    faults = ws.stats.process_faults
-    solve_ms = float(s.get("耗时毫秒") or 0)
-    asan_ms = float((a or {}).get("耗时毫秒") or 0) if a else 0.0
-    asan_clean = (a or {}).get("安检净")
+def _expect_mode(case_id: str) -> str | None:
+    c = _CASE_BY_ID.get(case_id)
+    return c["松弛"] if c else None
+
+
+def _shifts() -> dict[str, int]:
     return {
-        "进程异常": {
-            "通过": faults == 0,
-            "实际": faults,
-            "上限": 0,
-            "说明": "松弛/净安不得异常退出",
-        },
-        "余量": {
-            "通过": bool(s.get("余量通过")),
-            "实际": s.get("余量"),
-            "说明": "余量须落在门内",
-        },
-        "最大对照": {
-            "通过": bool(s.get("最大对照通过")),
-            "实际": s.get("最大对照误差"),
-            "说明": "与参考场最大误差须落在门内",
-        },
-        "二范对照": {
-            "通过": bool(s.get("二范对照通过")),
-            "实际": s.get("二范对照误差"),
-            "说明": "与参考场二范误差须落在门内",
-        },
-        "求解耗时": {
-            "通过": solve_ms <= SOLVE_MS_LIMIT if s else False,
-            "实际毫秒": round(solve_ms, 2),
-            "上限毫秒": SOLVE_MS_LIMIT,
-            "说明": "单次松弛耗时",
-        },
-        "内存净安": {
-            "通过": bool(asan_clean) if asan_clean is not None else False,
-            "实际": "净" if asan_clean else ("未跑" if asan_clean is None else "红"),
-            "说明": "净化编译下不得非法访问",
-        },
-        "净安耗时": {
-            "通过": (asan_ms <= ASAN_MS_LIMIT) if a else False,
-            "实际毫秒": round(asan_ms, 2) if a else None,
-            "上限毫秒": ASAN_MS_LIMIT,
-            "说明": "单次净安耗时",
-        },
+        "求解次数": ws.stats.solve_count,
+        "净安次数": ws.stats.asan_count,
+        "习阵次数": ws.stats.drill_count,
     }
 
 
@@ -102,9 +68,7 @@ def health():
 def status():
     tools = ws.tool_status()
     return {
-        "求解次数": ws.stats.solve_count,
-        "净安次数": ws.stats.asan_count,
-        "习阵次数": ws.stats.drill_count,
+        **_shifts(),
         "进程异常": ws.stats.process_faults,
         "工况数": len(CASES),
         "编译器就绪": tools["编译器"],
@@ -120,104 +84,115 @@ def catalog():
     return {"工况": CASES, "习阵": DRILLS}
 
 
+@app.get("/api/round")
+def round_state(编号: str):
+    """按所选工况读回这一轮；不会拿别的工况的最近结果充数。"""
+    if 编号 not in _CASE_BY_ID:
+        raise HTTPException(400, "未知工况")
+    return {"本轮": ws.round_payload(编号, _expect_mode(编号)), "班次": _shifts()}
+
+
 @app.post("/api/solve")
 def solve(body: CaseBody):
-    ids = {c["编号"] for c in CASES}
-    if body.编号 not in ids:
+    if body.编号 not in _CASE_BY_ID:
         raise HTTPException(400, "未知工况")
-    r = ws.solve(body.编号, SOLVE_MS_LIMIT)
-    return {
-        "结果": r,
-        "门闩": _gates(r, None),
-        "班次": {
-            "求解次数": ws.stats.solve_count,
-            "净安次数": ws.stats.asan_count,
-            "习阵次数": ws.stats.drill_count,
-        },
-    }
+    ws.solve(body.编号, SOLVE_MS_LIMIT, store=True, view=True)
+    payload = ws.round_payload(body.编号, _expect_mode(body.编号))
+    return {"本轮": payload, "结果": payload["最近求解"], "门闩": payload["门闩"], "班次": _shifts()}
 
 
 @app.post("/api/asan")
 def asan(body: CaseBody):
-    ids = {c["编号"] for c in CASES}
-    if body.编号 not in ids:
+    if body.编号 not in _CASE_BY_ID:
         raise HTTPException(400, "未知工况")
-    r = ws.asan_run(body.编号, ASAN_MS_LIMIT)
-    return {
-        "结果": r,
-        "门闩": _gates(ws._last_solve, r),
-        "班次": {
-            "求解次数": ws.stats.solve_count,
-            "净安次数": ws.stats.asan_count,
-            "习阵次数": ws.stats.drill_count,
-        },
-    }
+    ws.asan_run(body.编号, ASAN_MS_LIMIT, store=True, view=True)
+    payload = ws.round_payload(body.编号, _expect_mode(body.编号))
+    return {"本轮": payload, "结果": payload["最近净安"], "门闩": payload["门闩"], "班次": _shifts()}
 
 
 @app.post("/api/drill")
 def drill(body: DrillBody):
-    drill = next((d for d in DRILLS if d["编号"] == body.编号), None)
-    if not drill:
+    d = next((x for x in DRILLS if x["编号"] == body.编号), None)
+    if not d:
         raise HTTPException(400, "未知习阵")
-    case_id = drill["工况"]
-    solve_r = ws.solve(case_id, SOLVE_MS_LIMIT)
+    case_id = d["工况"]
+    # 习阵走旁路：只计数、只出核对，绝不并入主路径的轮，也不改当前场。
+    solve_r = ws.solve(case_id, SOLVE_MS_LIMIT, store=False, view=False)
     asan_r = None
-    if drill.get("要净安"):
-        asan_r = ws.asan_run(case_id, ASAN_MS_LIMIT)
+    if d.get("要净安"):
+        asan_r = ws.asan_run(case_id, ASAN_MS_LIMIT, store=False, view=False)
     ws.stats.drill_count += 1
 
-    checks = []
+    checks: list[dict[str, Any]] = []
     overall = True
 
     def add(name: str, ok: bool) -> None:
         nonlocal overall
-        checks.append({"项": name, "通过": ok})
+        checks.append({"项": name, "通过": bool(ok)})
         if not ok:
             overall = False
 
-    expect_pass = bool(drill.get("期望总通过"))
-    add("总通过取向", bool(solve_r.get("总通过")) == expect_pass if not drill.get("要净安") else True)
+    expect_mode = _expect_mode(case_id)
+    got_mode = str(solve_r.get("松弛方式") or "")
+    add("方式一致", bool(expect_mode) and got_mode == expect_mode)
+    add("本轮工况", (solve_r.get("工况编号") or case_id) == case_id)
 
-    if drill.get("期望余量红"):
+    if d.get("期望余量红"):
         add("余量应红", not bool(solve_r.get("余量通过")))
-    if drill.get("期望净安净") is True:
+    if d.get("期望净安净") is True:
         add("净安应净", bool((asan_r or {}).get("安检净")))
-    if drill.get("期望净安净") is False:
+    if d.get("期望净安净") is False:
         add("净安应红", not bool((asan_r or {}).get("安检净")))
 
-    if drill.get("要净安"):
-        got_clean = bool((asan_r or {}).get("安检净"))
-        if drill.get("期望净安净") is False:
-            add("习阵总取向", (not got_clean) and (not bool(solve_r.get("总通过")) or True))
-        else:
-            add("习阵总取向", bool(solve_r.get("总通过")) and got_clean)
+    if d.get("要净安"):
+        add(
+            "习阵总取向",
+            bool(solve_r.get("总通过")) and bool((asan_r or {}).get("安检净"))
+            if d.get("期望净安净") is not False
+            else not bool((asan_r or {}).get("安检净")),
+        )
     else:
-        if "期望余量红" in drill or drill.get("期望总通过") is False:
-            add("习阵总取向", bool(solve_r.get("总通过")) == expect_pass)
-        else:
+        add("习阵总取向", bool(solve_r.get("总通过")) == bool(d.get("期望总通过")))
+        if d.get("期望总通过"):
+            # 对照合取：余量与两路范数对照须同一轮一起绿，少一项不算。
             add("余量", bool(solve_r.get("余量通过")))
             add("最大对照", bool(solve_r.get("最大对照通过")))
             add("二范对照", bool(solve_r.get("二范对照通过")))
 
     return {
-        "习阵": drill,
-        "习阵通过": overall and all(c["通过"] for c in checks),
+        "习阵": d,
+        "工况编号": case_id,
+        "松弛方式": got_mode,
+        "场记号": f"{case_id}·旁路",
+        "习阵通过": overall,
         "核对": checks,
         "结果": solve_r,
         "净安": asan_r,
-        "门闩": _gates(solve_r, asan_r),
+        "门闩": ws.gates_from(solve_r, asan_r),
+        "班次": _shifts(),
     }
 
 
 @app.get("/api/last")
 def last():
+    cid = ws.view_case
+    if not cid:
+        return {"本轮": ws.round_payload("", None), "最近求解": None, "最近净安": None}
+    payload = ws.round_payload(cid, _expect_mode(cid))
     return {
-        "最近求解": ws._last_solve,
-        "最近净安": ws._last_asan,
-        "门闩": _gates(ws._last_solve, ws._last_asan),
+        "本轮": payload,
+        "最近求解": payload["最近求解"],
+        "最近净安": payload["最近净安"],
+        "门闩": payload["门闩"],
     }
 
 
 @app.get("/api/export")
-def export():
-    return {"文本": ws.export_text()}
+def export(编号: str | None = None):
+    cid = 编号 or ws.view_case or ""
+    if cid and cid not in _CASE_BY_ID:
+        raise HTTPException(400, "未知工况")
+    return {
+        "工况编号": cid,
+        "文本": ws.export_text(cid, _expect_mode(cid) if cid else None),
+    }

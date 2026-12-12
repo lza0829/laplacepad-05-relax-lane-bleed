@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /** 底区四页：不用顶栏多签，也不做左轨目录 */
 const DETAIL = [
@@ -31,12 +31,12 @@ function Stamp({ ok, children }) {
   );
 }
 
-function HeatField({ samples, w, h, title }) {
+function HeatField({ samples, w, h, title, note }) {
   if (!samples?.length || !w || !h) {
     return (
       <div className="field void">
-        <p>格场廊空着</p>
-        <span>先在上方点一条工况，再按「跑松弛」。</span>
+        <p>格床空着</p>
+        <span>{note || "这一轮还没有松弛场；先选工况再按「跑松弛」。"}</span>
       </div>
     );
   }
@@ -69,7 +69,7 @@ function HeatField({ samples, w, h, title }) {
         {cells}
       </div>
       <div className="field-tag">
-        <em>格场廊</em>
+        <em>格床</em>
         <strong>{title}</strong>
         <span>
           {w}×{h} 抽样
@@ -79,59 +79,75 @@ function HeatField({ samples, w, h, title }) {
   );
 }
 
+function fmtSci(v, digits = 3) {
+  return v == null ? "—" : Number(v).toExponential(digits);
+}
+
 export default function App() {
   const [detail, setDetail] = useState("边载");
   const [status, setStatus] = useState(null);
   const [catalog, setCatalog] = useState({ 工况: [], 习阵: [] });
   const [caseId, setCaseId] = useState("harmonic_xy");
   const [drillId, setDrillId] = useState("drill_residual");
-  const [last, setLast] = useState(null);
-  const [gates, setGates] = useState(null);
+  const [round, setRound] = useState(null);
   const [exportText, setExportText] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [drillResult, setDrillResult] = useState(null);
-
-  const solve = last?.最近求解;
-  const asan = last?.最近净安;
-  const samples = solve?.场抽样 || [];
-  const sw = solve?.场抽样宽 || 0;
-  const sh = solve?.场抽样高 || 0;
+  const reqRef = useRef(0);
 
   const currentCase = useMemo(
     () => (catalog.工况 || []).find((c) => c.编号 === caseId),
     [catalog, caseId],
   );
 
-  const refresh = useCallback(async () => {
-    setErr("");
-    const [st, cat, lt, ex] = await Promise.all([
-      api("/api/status"),
-      api("/api/catalog"),
-      api("/api/last"),
-      api("/api/export"),
+  // 只认「本次所选工况」的那一轮；别的工况的场一律不拿来充数。
+  const shown = round && round.工况编号 === caseId ? round : null;
+  const solve = shown?.最近求解 || null;
+  const asan = shown?.最近净安 || null;
+  const sameRound = !!shown?.净安同轮;
+  const samples = solve?.场抽样 || [];
+  const sw = solve?.场抽样宽 || 0;
+  const sh = solve?.场抽样高 || 0;
+  const g = shown?.门闩 || {};
+
+  const loadRound = useCallback(async (cid) => {
+    const token = ++reqRef.current;
+    const [rnd, ex] = await Promise.all([
+      api(`/api/round?编号=${encodeURIComponent(cid)}`),
+      api(`/api/export?编号=${encodeURIComponent(cid)}`),
     ]);
-    setStatus(st);
-    setCatalog(cat);
-    setLast(lt);
-    setGates(lt.门闩);
+    if (token !== reqRef.current) return null; // 切得太快，丢弃旧回包
+    setRound(rnd.本轮);
     setExportText(ex.文本 || "");
+    return rnd.本轮;
   }, []);
 
+  const refreshAll = useCallback(
+    async (cid) => {
+      setErr("");
+      const [st, cat] = await Promise.all([api("/api/status"), api("/api/catalog")]);
+      setStatus(st);
+      setCatalog(cat);
+      await loadRound(cid);
+    },
+    [loadRound],
+  );
+
   useEffect(() => {
-    refresh().catch((e) => setErr(String(e.message || e)));
-  }, [refresh]);
+    refreshAll(caseId).catch((e) => setErr(String(e.message || e)));
+  }, [caseId, refreshAll]);
 
   const runSolve = async () => {
     setBusy(true);
     setErr("");
     try {
-      const r = await api("/api/solve", {
+      await api("/api/solve", {
         method: "POST",
         body: JSON.stringify({ 编号: caseId }),
       });
-      setGates(r.门闩);
-      await refresh();
+      await loadRound(caseId);
+      setStatus(await api("/api/status"));
     } catch (e) {
       setErr(String(e.message || e));
     } finally {
@@ -143,12 +159,12 @@ export default function App() {
     setBusy(true);
     setErr("");
     try {
-      const r = await api("/api/asan", {
+      await api("/api/asan", {
         method: "POST",
         body: JSON.stringify({ 编号: caseId }),
       });
-      setGates(r.门闩);
-      await refresh();
+      await loadRound(caseId);
+      setStatus(await api("/api/status"));
     } catch (e) {
       setErr(String(e.message || e));
     } finally {
@@ -165,9 +181,9 @@ export default function App() {
         body: JSON.stringify({ 编号: drillId }),
       });
       setDrillResult(r);
-      setGates(r.门闩);
       setDetail("习阵");
-      await refresh();
+      await loadRound(caseId); // 旁路习阵不并入主路径，重读仍是本轮
+      setStatus(await api("/api/status"));
     } catch (e) {
       setErr(String(e.message || e));
     } finally {
@@ -175,7 +191,9 @@ export default function App() {
     }
   };
 
-  const g = gates || {};
+  const alignedNote = shown
+    ? shown.同轮?.摘要
+    : "本轮未跑；格床、余量与对照都留白，不借用别的方式的场。";
 
   const detailBody = () => {
     if (detail === "边载") {
@@ -186,7 +204,9 @@ export default function App() {
             <p>{currentCase?.说明 || "尚未选定工况。"}</p>
             <ul className="plain">
               <li>边载形态：{currentCase?.边载 || "—"}</li>
-              <li>默认松弛：{currentCase?.松弛 || "—"}</li>
+              <li>所选方式：{currentCase?.松弛 || "—"}</li>
+              <li>本轮方式：{solve?.松弛方式 || "未跑"}</li>
+              <li>本轮轮号：{shown?.轮编号 || "未跑"}</li>
               <li>
                 最近横×纵：
                 {solve ? `${solve.横格} × ${solve.纵格}` : "未装载"}
@@ -203,24 +223,16 @@ export default function App() {
             <h4>余量屏 · 范数对读</h4>
             <ul className="plain">
               <li>
-                余量：
-                {solve?.余量 != null ? Number(solve.余量).toExponential(3) : "—"}
+                余量：{fmtSci(solve?.余量)}
                 （{solve ? (solve.余量通过 ? "门内" : "超门") : "未跑"}）
               </li>
-              <li>
-                最大对照：
-                {solve?.最大对照误差 != null
-                  ? Number(solve.最大对照误差).toExponential(3)
-                  : "—"}
-              </li>
-              <li>
-                二范对照：
-                {solve?.二范对照误差 != null
-                  ? Number(solve.二范对照误差).toExponential(3)
-                  : "—"}
-              </li>
+              <li>最大对照：{fmtSci(solve?.最大对照误差)}</li>
+              <li>二范对照：{fmtSci(solve?.二范对照误差)}</li>
             </ul>
-            <p className="hint">余量屏与范数对读合在裁决带上读；此处只补数字。</p>
+            <p className="hint">
+              余量屏、范数对读与格床同属一轮：这一轮的方式是
+              {solve?.松弛方式 ? `「${solve.松弛方式}」` : "未跑"}。
+            </p>
           </div>
         </div>
       );
@@ -231,26 +243,45 @@ export default function App() {
           <div>
             <h4>松弛席</h4>
             <ul className="plain">
-              <li>方式：{solve?.松弛方式 || currentCase?.松弛 || "—"}</li>
+              <li>所选方式：{currentCase?.松弛 || "—"}</li>
+              <li>本轮方式：{solve?.松弛方式 || "未跑"}</li>
+              <li>本轮轮号：{shown?.轮编号 || "未跑"}</li>
               <li>轮次：{solve?.迭代轮次 ?? "—"}</li>
               <li>总通过：{solve ? (solve.总通过 ? "齐" : "未齐") : "未跑"}</li>
             </ul>
-            <p className="hint">{solve?.摘要 || "跑松弛后这里落纪要。"}</p>
+            <p className={shown?.方式一致 === false ? "hint bad-text" : "hint"}>
+              {shown?.同轮?.摘要 || alignedNote}
+            </p>
           </div>
           <div>
             <h4>净安闸</h4>
             <ul className="plain">
-              <li>净安：{asan ? (asan.安检净 ? "净" : "红") : "未跑"}</li>
+              <li>
+                净安：
+                {sameRound
+                  ? asan.安检净
+                    ? "净"
+                    : "红"
+                  : asan
+                    ? "缺松弛，本轮未齐"
+                    : "未跑"}
+              </li>
               <li>
                 净安耗时：
-                {asan?.耗时毫秒 != null ? `${Number(asan.耗时毫秒).toFixed(1)} ms` : "—"}
+                {sameRound && asan?.耗时毫秒 != null
+                  ? `${Number(asan.耗时毫秒).toFixed(1)} ms`
+                  : "—"}
               </li>
               <li>
                 松弛耗时：
                 {solve?.耗时毫秒 != null ? `${Number(solve.耗时毫秒).toFixed(1)} ms` : "—"}
               </li>
             </ul>
-            <p className="hint">{asan?.安检说明 || "按「跑净安」后更新。"}</p>
+            <p className="hint">
+              {sameRound
+                ? asan?.安检说明 || "本轮净安已并入。"
+                : "本轮还没有松弛场，净安单独跑不算收口。"}
+            </p>
           </div>
         </div>
       );
@@ -275,6 +306,9 @@ export default function App() {
             <p className="hint">
               {(catalog.习阵 || []).find((d) => d.编号 === drillId)?.说明 || ""}
             </p>
+            <p className="hint">
+              习阵是旁路核验，只出核对，不并入主路径本轮，也不改格床。
+            </p>
           </div>
           <div>
             <h4>核对</h4>
@@ -283,6 +317,10 @@ export default function App() {
                 <p>
                   「{drillResult.习阵?.标题}」
                   {drillResult.习阵通过 ? "通过" : "未过"}
+                </p>
+                <p className="hint">
+                  习阵工况：{drillResult.工况编号 || "—"} · 方式：
+                  {drillResult.松弛方式 || "—"} · 记号：{drillResult.场记号 || "—"}
                 </p>
                 <ul className="checks">
                   {(drillResult.核对 || []).map((k) => (
@@ -307,6 +345,7 @@ export default function App() {
             <li>求解 {status?.求解次数 ?? 0}</li>
             <li>净安 {status?.净安次数 ?? 0}</li>
             <li>习阵 {status?.习阵次数 ?? 0}</li>
+            <li>进程异常 {status?.进程异常 ?? 0}</li>
             <li>普通二进制 {status?.普通二进制就绪 ? "就绪" : "缺"}</li>
             <li>净化二进制 {status?.净化二进制就绪 ? "就绪" : "缺"}</li>
           </ul>
@@ -333,7 +372,12 @@ export default function App() {
           <button type="button" className="act" disabled={busy} onClick={runAsan}>
             跑净安
           </button>
-          <button type="button" className="act" disabled={busy} onClick={() => refresh()}>
+          <button
+            type="button"
+            className="act"
+            disabled={busy}
+            onClick={() => refreshAll(caseId).catch((e) => setErr(String(e.message || e)))}
+          >
             重读网况
           </button>
           <button
@@ -341,9 +385,13 @@ export default function App() {
             className="act"
             disabled={busy}
             onClick={async () => {
-              const ex = await api("/api/export");
-              setExportText(ex.文本 || "");
-              setDetail("班次");
+              try {
+                const ex = await api(`/api/export?编号=${encodeURIComponent(caseId)}`);
+                setExportText(ex.文本 || "");
+                setDetail("班次");
+              } catch (e) {
+                setErr(String(e.message || e));
+              }
             }}
           >
             写出网况摘录
@@ -351,8 +399,8 @@ export default function App() {
         </div>
       </header>
 
-      <section className="runway" aria-label="格场廊工况">
-        <div className="runway-label">格场廊</div>
+      <section className="runway" aria-label="格床廊工况">
+        <div className="runway-label">格床廊</div>
         <div className="chips">
           {(catalog.工况 || []).map((c) => (
             <button
@@ -373,44 +421,46 @@ export default function App() {
       {err ? <div className="err">{err}</div> : null}
 
       <section className="hero">
-        <HeatField samples={samples} w={sw} h={sh} title={currentCase?.标题 || "未选"} />
+        <HeatField
+          samples={samples}
+          w={sw}
+          h={sh}
+          title={`${shown?.工况标题 || currentCase?.标题 || "未选"} · ${
+            solve?.松弛方式 || "未跑"
+          }`}
+          note={alignedNote}
+        />
         <aside className="verdict" aria-label="裁决带">
-          <div className="v-head">裁决</div>
+          <div className="v-head">裁决 · {solve?.松弛方式 || "未跑"}</div>
           <div className="v-item">
             <span>余量屏</span>
-            <Stamp ok={solve ? !!solve.余量通过 : null}>
-              {solve?.余量 != null ? Number(solve.余量).toExponential(2) : "—"}
-            </Stamp>
+            <Stamp ok={solve ? !!solve.余量通过 : null}>{fmtSci(solve?.余量, 2)}</Stamp>
           </div>
           <div className="v-item">
             <span>范数对读 · 最大</span>
             <Stamp ok={solve ? !!solve.最大对照通过 : null}>
-              {solve?.最大对照误差 != null
-                ? Number(solve.最大对照误差).toExponential(2)
-                : "—"}
+              {fmtSci(solve?.最大对照误差, 2)}
             </Stamp>
           </div>
           <div className="v-item">
             <span>范数对读 · 二范</span>
             <Stamp ok={solve ? !!solve.二范对照通过 : null}>
-              {solve?.二范对照误差 != null
-                ? Number(solve.二范对照误差).toExponential(2)
-                : "—"}
+              {fmtSci(solve?.二范对照误差, 2)}
             </Stamp>
           </div>
           <div className="v-item">
             <span>净安闸</span>
-            <Stamp ok={asan ? !!asan.安检净 : null}>
-              {asan ? (asan.安检净 ? "净" : "红") : "—"}
+            <Stamp ok={sameRound ? !!asan.安检净 : null}>
+              {sameRound ? (asan.安检净 ? "净" : "红") : "—"}
             </Stamp>
           </div>
           <div className="v-item">
             <span>耗时</span>
-            <Stamp ok={g.求解耗时 ? !!g.求解耗时.通过 : solve ? !!solve.耗时通过 : null}>
+            <Stamp ok={g.求解耗时 ? !!g.求解耗时.通过 : null}>
               {solve?.耗时毫秒 != null ? `${Number(solve.耗时毫秒).toFixed(0)} ms` : "—"}
             </Stamp>
           </div>
-          <p className="v-note">{solve?.摘要 || status?.说明 || ""}</p>
+          <p className="v-note">{shown?.同轮?.摘要 || alignedNote}</p>
         </aside>
       </section>
 

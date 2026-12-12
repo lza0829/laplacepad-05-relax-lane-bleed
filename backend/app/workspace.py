@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,9 +22,29 @@ class Stats:
 
 
 @dataclass
+class LaneRound:
+    """一轮：某个工况（即某种松弛方式）的一次松弛 + 该轮内的净安。
+
+    求解与净安必须落在同一轮里才算收口；换工况重跑会另起一轮，
+    旧轮不会挂到新方式上。"""
+    case_id: str
+    seq: int
+    relax_zh: str = ""
+    title_zh: str = ""
+    solve: dict[str, Any] | None = None
+    asan: dict[str, Any] | None = None
+
+
+@dataclass
 class PadWorkspace:
     root: Path
+    solve_ms_limit: float = 20000.0
+    asan_ms_limit: float = 45000.0
     stats: Stats = field(default_factory=Stats)
+    _rounds: dict[str, LaneRound] = field(default_factory=dict)
+    _view_case: str | None = None
+    _next_seq: int = 0
+    _lock: threading.RLock = field(default_factory=threading.RLock)
     _last_solve: dict[str, Any] | None = None
     _last_asan: dict[str, Any] | None = None
     _bin_normal: Path | None = None
@@ -36,6 +57,8 @@ class PadWorkspace:
         self.cpp = self.root / "cpp"
         self.build_n = self.cpp / "build-normal"
         self.build_a = self.cpp / "build-asan"
+
+    # ---- 构建 -------------------------------------------------------------
 
     def _src_mtime(self) -> float:
         latest = 0.0
@@ -119,6 +142,8 @@ class PadWorkspace:
             "净化二进制": bool(self._bin_asan and self._bin_asan.exists()),
         }
 
+    # ---- 解析 -------------------------------------------------------------
+
     def _parse_kv(self, text: str) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for line in text.splitlines():
@@ -186,6 +211,7 @@ class PadWorkspace:
         except subprocess.TimeoutExpired:
             self.stats.process_faults += 1
             return {
+                "工况编号": case_id,
                 "总通过": False,
                 "摘要": "求解超时",
                 "耗时毫秒": (time.perf_counter() - t0) * 1000,
@@ -202,6 +228,7 @@ class PadWorkspace:
         except OSError:
             self.stats.process_faults += 1
             return {
+                "工况编号": case_id,
                 "总通过": False,
                 "摘要": "进程未能启动",
                 "耗时毫秒": (time.perf_counter() - t0) * 1000,
@@ -226,6 +253,8 @@ class PadWorkspace:
             asan_hit = True
 
         parsed = self._parse_kv(proc.stdout or "")
+        if not parsed.get("工况编号"):
+            parsed["工况编号"] = case_id
         parsed["耗时毫秒"] = round(ms, 3)
         parsed["原始退出码"] = proc.returncode
         # 预期内的净安击中不算进程异常
@@ -253,45 +282,225 @@ class PadWorkspace:
 
         return parsed
 
-    def solve(self, case_id: str, time_limit_ms: float) -> dict[str, Any]:
+    # ---- 轮（按工况/方式隔开） -------------------------------------------
+
+    def solve(
+        self,
+        case_id: str,
+        time_limit_ms: float,
+        *,
+        store: bool = True,
+        view: bool = True,
+    ) -> dict[str, Any]:
+        """跑一轮松弛。store=True 时该结果成为该工况的新一轮，并作废该工况旧净安。
+
+        store=False 供习阵旁路使用：只计数，不碰本轮，也不改当前场。"""
         r = self._run_bin(False, case_id, time_limit_ms)
-        self.stats.solve_count += 1
-        self.stats.last_solve_ms = float(r.get("耗时毫秒") or 0)
-        self._last_solve = r
-        return r
-
-    def asan_run(self, case_id: str, time_limit_ms: float) -> dict[str, Any]:
-        r = self._run_bin(True, case_id, time_limit_ms)
-        self.stats.asan_count += 1
-        self.stats.last_asan_ms = float(r.get("耗时毫秒") or 0)
-        self._last_asan = r
-        return r
-
-    def export_text(self) -> str:
-        s = self._last_solve or {}
-        a = self._last_asan
-        lines = [
-            "稳网·网况摘录",
-            f"求解次数={self.stats.solve_count}",
-            f"净安次数={self.stats.asan_count}",
-            f"习阵次数={self.stats.drill_count}",
-            f"进程异常={self.stats.process_faults}",
-        ]
-        if s:
-            lines.extend(
-                [
-                    f"最近工况={s.get('工况标题') or s.get('工况编号')}",
-                    f"松弛方式={s.get('松弛方式')}",
-                    f"迭代轮次={s.get('迭代轮次')}",
-                    f"余量={s.get('余量')}",
-                    f"余量通过={'是' if s.get('余量通过') else '否'}",
-                    f"最大对照={s.get('最大对照误差')}",
-                    f"二范对照={s.get('二范对照误差')}",
-                    f"总通过={'是' if s.get('总通过') else '否'}",
-                    f"摘要={s.get('摘要')}",
-                ]
+        with self._lock:
+            self.stats.solve_count += 1
+            self.stats.last_solve_ms = float(r.get("耗时毫秒") or 0)
+            if not store:
+                r["轮编号"] = None
+                return r
+            self._next_seq += 1
+            lane = LaneRound(
+                case_id=case_id,
+                seq=self._next_seq,
+                relax_zh=str(r.get("松弛方式") or ""),
+                title_zh=str(r.get("工况标题") or ""),
+                solve=r,
+                asan=None,
             )
-        if a is not None:
-            lines.append(f"最近净安={'净' if a.get('安检净') else '红'}")
-            lines.append(f"净安说明={a.get('安检说明')}")
-        return "\n".join(lines) + "\n"
+            # 同一工况重跑即另起一轮：旧净安不属于这一轮，必须丢掉。
+            self._rounds[case_id] = lane
+            r["轮编号"] = lane.seq
+            self._last_solve = r
+            if view:
+                self._view_case = case_id
+        return r
+
+    def asan_run(
+        self,
+        case_id: str,
+        time_limit_ms: float,
+        *,
+        store: bool = True,
+        view: bool = True,
+    ) -> dict[str, Any]:
+        """跑净安。store=True 时并入该工况当前这一轮；没有松弛的轮不会自动算收口。"""
+        r = self._run_bin(True, case_id, time_limit_ms)
+        with self._lock:
+            self.stats.asan_count += 1
+            self.stats.last_asan_ms = float(r.get("耗时毫秒") or 0)
+            if not store:
+                r["轮编号"] = None
+                return r
+            lane = self._rounds.get(case_id)
+            if lane is None:
+                self._next_seq += 1
+                lane = LaneRound(case_id=case_id, seq=self._next_seq)
+                self._rounds[case_id] = lane
+            lane.asan = r
+            if not lane.relax_zh:
+                lane.relax_zh = str(r.get("松弛方式") or "")
+            if not lane.title_zh:
+                lane.title_zh = str(r.get("工况标题") or "")
+            r["轮编号"] = lane.seq
+            self._last_asan = r
+            if view:
+                self._view_case = case_id
+        return r
+
+    def gates_from(
+        self, solve: dict[str, Any] | None, asan: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """门闩只按传入的同一轮松弛/净安算，绝不去取别的工况的最近结果。"""
+        s = solve or {}
+        a = asan
+        faults = self.stats.process_faults
+        solve_ms = float(s.get("耗时毫秒") or 0)
+        asan_ms = float((a or {}).get("耗时毫秒") or 0) if a else 0.0
+        asan_clean = (a or {}).get("安检净")
+        return {
+            "进程异常": {
+                "通过": faults == 0,
+                "实际": faults,
+                "上限": 0,
+                "说明": "松弛/净安不得异常退出",
+            },
+            "余量": {
+                "通过": bool(s.get("余量通过")),
+                "实际": s.get("余量"),
+                "说明": "余量须落在门内",
+            },
+            "最大对照": {
+                "通过": bool(s.get("最大对照通过")),
+                "实际": s.get("最大对照误差"),
+                "说明": "与参考场最大误差须落在门内",
+            },
+            "二范对照": {
+                "通过": bool(s.get("二范对照通过")),
+                "实际": s.get("二范对照误差"),
+                "说明": "与参考场二范误差须落在门内",
+            },
+            "求解耗时": {
+                "通过": solve_ms <= self.solve_ms_limit if s else False,
+                "实际毫秒": round(solve_ms, 2),
+                "上限毫秒": self.solve_ms_limit,
+                "说明": "单次松弛耗时",
+            },
+            "内存净安": {
+                "通过": bool(asan_clean) if asan_clean is not None else False,
+                "实际": "净" if asan_clean else ("未跑" if asan_clean is None else "红"),
+                "说明": "净化编译下不得非法访问",
+            },
+            "净安耗时": {
+                "通过": (asan_ms <= self.asan_ms_limit) if a else False,
+                "实际毫秒": round(asan_ms, 2) if a else None,
+                "上限毫秒": self.asan_ms_limit,
+                "说明": "单次净安耗时",
+            },
+        }
+
+    def _payload(
+        self,
+        case_id: str,
+        lane: LaneRound | None,
+        expected_mode: str | None,
+    ) -> dict[str, Any]:
+        solve = lane.solve if lane else None
+        asan = lane.asan if lane else None
+        mode = str((solve or {}).get("松弛方式") or (lane.relax_zh if lane else "") or "")
+        title = str(
+            (solve or {}).get("工况标题")
+            or (asan or {}).get("工况标题")
+            or (lane.title_zh if lane else "")
+            or ""
+        )
+        expected = expected_mode or mode
+
+        # 同轮核验：这一轮的方式/场是否就是当前所选方式。
+        if solve is None:
+            aligned: bool | None = None
+            summary = "本轮尚未跑松弛，格床与余量屏留空"
+        elif (solve.get("工况编号") or case_id) != case_id or (
+            mode and expected and mode != expected
+        ):
+            aligned = False
+            summary = "方式已经切了，场仍是上一路的"
+        else:
+            aligned = True
+            summary = "各方式各自收口，彼此分得开"
+
+        gates = self.gates_from(solve, asan)
+        done = bool(solve and solve.get("总通过") and asan and asan.get("安检净"))
+        seq = lane.seq if lane else 0
+        return {
+            "工况编号": case_id,
+            "工况标题": title,
+            "松弛方式": mode,
+            "所选方式": expected,
+            "方式一致": aligned,
+            "轮编号": seq or None,
+            "场记号": f"{case_id}#{seq}" if solve and seq else None,
+            "有松弛": bool(solve),
+            "有净安": bool(asan),
+            "净安同轮": bool(solve and asan),
+            "最近求解": solve,
+            "最近净安": asan,
+            "门闩": gates,
+            "齐": done,
+            "同轮": {"一致": aligned, "摘要": summary},
+        }
+
+    def round_payload(
+        self, case_id: str, expected_mode: str | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            lane = self._rounds.get(case_id)
+            return self._payload(case_id, lane, expected_mode)
+
+    @property
+    def view_case(self) -> str | None:
+        with self._lock:
+            return self._view_case
+
+    # ---- 摘录 -------------------------------------------------------------
+
+    def export_text(
+        self, case_id: str | None = None, expected_mode: str | None = None
+    ) -> str:
+        with self._lock:
+            cid = case_id or self._view_case or ""
+            lane = self._rounds.get(cid) if cid else None
+            payload = self._payload(cid, lane, expected_mode)
+            s = payload["最近求解"] or {}
+            a = payload["最近净安"]
+            lines = [
+                "稳网·网况摘录",
+                f"工况编号={payload['工况编号'] or '未选'}",
+                f"工况标题={payload['工况标题'] or '未选'}",
+                f"轮编号={payload['轮编号'] if payload['轮编号'] else '未跑'}",
+                f"场记号={payload['场记号'] or '未跑'}",
+                f"松弛方式={payload['松弛方式'] or '未跑'}",
+                f"所选方式={payload['所选方式'] or '未跑'}",
+                f"方式一致="
+                + ("未跑" if payload["方式一致"] is None else ("是" if payload["方式一致"] else "否")),
+                f"同轮摘要={payload['同轮']['摘要']}",
+                f"余量={s.get('余量') if s else '未跑'}",
+                f"余量通过={'是' if s.get('余量通过') else '否'}" if s else "余量通过=未跑",
+                f"最大对照={s.get('最大对照误差') if s else '未跑'}",
+                f"二范对照={s.get('二范对照误差') if s else '未跑'}",
+                f"总通过={'是' if s.get('总通过') else '否'}" if s else "总通过=未跑",
+                f"净安={'净' if a and a.get('安检净') else ('红' if a else '未跑')}",
+                f"本轮齐={'是' if payload['齐'] else '否'}",
+                f"求解次数={self.stats.solve_count}",
+                f"净安次数={self.stats.asan_count}",
+                f"习阵次数={self.stats.drill_count}",
+                f"进程异常={self.stats.process_faults}",
+            ]
+            if s:
+                lines.append(f"摘要={s.get('摘要')}")
+            if a:
+                lines.append(f"净安说明={a.get('安检说明')}")
+            return "\n".join(lines) + "\n"
